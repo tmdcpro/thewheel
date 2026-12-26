@@ -287,6 +287,10 @@
             ]
         };
 
+        const API_BASE = window.location.protocol.startsWith('http')
+            ? window.location.origin
+            : 'http://localhost:5000';
+
         function searchProjects() {
             const query = document.getElementById('search-query').value.trim();
             if (!query) {
@@ -296,13 +300,13 @@
 
             const status = document.getElementById('search-status');
             status.className = 'loading';
-            status.textContent = '🔄 Searching GitHub API...';
+            status.textContent = '🔄 Searching GitHub & analyzing with Gemini...';
 
             // Build filter parameters
             const filters = buildFilters();
             
             // Make API call to backend
-            fetch('http://localhost:5000/api/search', {
+            fetch(`${API_BASE}/api/search`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -324,13 +328,18 @@
                 }
                 
                 updateVisualization(data);
+                if (Array.isArray(data.blue_oceans) && data.blue_oceans.length > 0) {
+                    displayBackendBlueOceans(data.blue_oceans);
+                }
+                const aiLabel = data.ai_mode === 'gemini' ? 'Gemini AI' : 'Keyword fallback';
+                const srcLabel = data.source === 'github_api' ? 'GitHub API' : 'Mock fallback';
                 status.className = 'status';
-                status.textContent = `✅ Found ${data.total_projects} projects from GitHub API`;
+                status.textContent = `✅ ${data.total_projects} projects (${srcLabel} • ${aiLabel})`;
             })
             .catch(error => {
                 console.error('API Error:', error);
                 status.className = 'status';
-                status.textContent = '⚠️ API unavailable, using mock data';
+                status.textContent = '⚠️ API unavailable, using offline mock data';
                 
                 // Fallback to mock data
                 const mockResults = generateMockResults(query, filters);
@@ -448,8 +457,10 @@
             renderViz(data);
             
             // Update stats
+            const projectCount = data.nodes.filter(n => n.type === 'Project').length;
+            const componentCount = data.nodes.filter(n => n.type === 'Component').length;
             document.getElementById('stats').innerHTML = 
-                `<strong>Projects:</strong> ${data.nodes.length}<br><strong>Connections:</strong> ${data.links.length}`;
+                `<strong>Projects:</strong> ${projectCount} | <strong>Components:</strong> ${componentCount}<br><strong>Connections:</strong> ${data.links.length}`;
         }
 
         function renderViz(data) {
@@ -478,7 +489,7 @@
                 .data(data.nodes)
                 .enter().append("circle")
                 .attr("class", d => `node node-${(d.type || 'default').toLowerCase()}`)
-                .attr("r", 15)
+                .attr("r", d => d.type === 'Project' ? 15 : 10)
                 .on("mouseover", (event, d) => {
                     showTooltip(event, d);
                 })
@@ -537,8 +548,16 @@
             }
         }
 
-        // Initialize with default data
-        updateVisualization(initialData);
+        function displayBackendBlueOceans(backendOpportunities) {
+            const mapped = (backendOpportunities || []).map(opp => ({
+                domain: opp.topic,
+                projects: opp.project_count,
+                components: opp.component_count,
+                score: opp.blue_ocean_score,
+                insight: opp.insight || generateInsight(opp.topic, { projects: opp.project_count }, opp.blue_ocean_score)
+            }));
+            displayBlueOceanResults(mapped);
+        }
 
         function analyzeBlueOceans() {
             if (!currentData || currentData.nodes.length === 0) {
@@ -547,17 +566,27 @@
             }
 
             const blueOceanResults = document.getElementById('blue-ocean-results');
-            blueOceanResults.innerHTML = '🔄 Analyzing market opportunities...';
+            blueOceanResults.innerHTML = '🔄 Querying graph for Blue Ocean opportunities...';
 
-            // Simulate Blue Ocean analysis
-            setTimeout(() => {
-                const opportunities = calculateBlueOceans(currentData);
-                displayBlueOceanResults(opportunities);
-            }, 1000);
+            fetch(`${API_BASE}/api/blue-oceans`)
+                .then(res => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    return res.json();
+                })
+                .then(payload => {
+                    if (Array.isArray(payload.opportunities) && payload.opportunities.length > 0) {
+                        displayBackendBlueOceans(payload.opportunities);
+                    } else {
+                        displayBlueOceanResults(calculateBlueOceans(currentData));
+                    }
+                })
+                .catch(() => {
+                    displayBlueOceanResults(calculateBlueOceans(currentData));
+                });
         }
 
         function calculateBlueOceans(data) {
-            // Group projects by technology/domain
+            // Offline fallback when backend API is unavailable
             const domains = {};
             
             data.nodes.forEach(node => {
@@ -624,7 +653,7 @@
                             ${opp.insight}
                         </div>
                         <div style="font-size: 10px; color: #666; margin-top: 2px;">
-                            ${opp.projects} projects analyzed
+                            ${opp.projects} projects • ${opp.components ?? 0} shared components
                         </div>
                     </div>
                 `;
@@ -643,14 +672,18 @@
             
             if (d.type === 'Project') {
                 content += `<div><strong>Organization:</strong> ${orgName}</div>`;
-                content += `<div><strong>Type:</strong> ${d.type}</div>`;
+                if (d.language) content += `<div><strong>Language:</strong> ${d.language}</div>`;
+                if (d.stars !== undefined) content += `<div><strong>Stars:</strong> ${Number(d.stars).toLocaleString()}</div>`;
+                if (d.description) content += `<div style="margin-top:4px;color:#ccc;">${d.description}</div>`;
                 if (d.url) {
-                    content += `<div><strong>URL:</strong> <span style="color: #4a90e2;">Click to open</span></div>`;
+                    content += `<div style="margin-top:4px;"><strong>URL:</strong> <span style="color: #4a90e2;">Click to open</span></div>`;
                 }
                 content += `<div class="meta">Click to open repository • Drag to move</div>`;
             } else {
                 content += `<div><strong>Type:</strong> ${d.type}</div>`;
-                content += `<div class="meta">Component or building block</div>`;
+                if (d.category) content += `<div><strong>Category:</strong> ${d.category}</div>`;
+                if (d.description) content += `<div style="margin-top:4px;color:#ccc;">${d.description}</div>`;
+                content += `<div class="meta">Reusable architectural component</div>`;
             }
             
             tooltip.innerHTML = content;
@@ -696,7 +729,7 @@
             let report = `# The Wheel Research Report\n\n`;
             report += `**Query:** ${query}\n`;
             report += `**Generated:** ${timestamp}\n`;
-            report += `**Projects Found:** ${currentData.nodes.length}\n`;
+            report += `**Nodes Found:** ${currentData.nodes.length}\n`;
             report += `**Relationships:** ${currentData.links.length}\n\n`;
             
             report += `## 📊 Project Analysis\n\n`;
