@@ -119,6 +119,9 @@ def _normalize_component_type(raw_type: str) -> str:
     if cleaned in ALLOWED_COMPONENT_TYPES:
         return cleaned
     lower = cleaned.lower()
+    for category in ALLOWED_COMPONENT_TYPES:
+        if category.lower() == lower:
+            return category
     mapping = {
         "api": "Interface",
         "cli": "Interface",

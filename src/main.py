@@ -8,8 +8,8 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from src.data.connection import db
-from src.data.exporter import export_landscape_to_json, validate_graph_data
+from src.data.connection import InMemoryGraphStore, MockSession, db
+from src.data.exporter import export_landscape_to_json, fetch_landscape_graph
 from src.engine.analyzer import ProjectAnalyzer
 from src.engine.github_adapter import GitHubAdapter
 from src.engine.strategy import StrategyAdvisor
@@ -27,7 +27,7 @@ def run_research(
     Execute the end-to-end research pipeline:
     1. Search GitHub repositories (with graceful mock fallback)
     2. Extract reusable components via Gemini AI (with keyword fallback)
-    3. Persist Projects, Authors, Topics, and Components into Neo4j or in-memory store
+    3. Persist Projects, Authors, Topics, and Components into Neo4j or an isolated in-memory store
     4. Compute Blue Ocean strategy scores
     5. Optionally export validated D3.js graph data
     """
@@ -38,9 +38,6 @@ def run_research(
 
     if db.mode == "disconnected":
         db.connect_from_env(mock=False)
-
-    if reset_store and db.mock_mode:
-        db.reset()
 
     print(f"🚀 Starting research for: '{query}' (db_mode={db.mode})")
     effective_filters = dict(filters or {})
@@ -53,11 +50,12 @@ def run_research(
     analyzer = ProjectAnalyzer(use_ai=use_ai)
     advisor = StrategyAdvisor()
 
-    # 2. Search GitHub with filters
+    # 2. Search GitHub with filters (before mutating any graph state)
     print("🔍 Searching GitHub...")
     projects = github.search(query, effective_filters)
+    is_mock_fallback = github.last_source == "mock_fallback"
 
-    # 3. Analyze & persist
+    # 3. Extract components for each returned project
     analyzed_projects: List[Dict[str, Any]] = []
     ai_modes = set()
 
@@ -66,51 +64,68 @@ def run_research(
         components = analyzer.extract_components(project)
         ai_modes.add(analyzer.last_extraction_mode)
         project["components"] = components
-
-        github.save_to_graph(project)
-        link_components_to_project(project)
         analyzed_projects.append(project)
 
-    # 4. Strategy Analysis
-    print("\n--- Strategy Analysis ---")
-    oceans = advisor.identify_blue_oceans(min_projects=2, limit=5)
-    if not oceans and analyzed_projects:
-        oceans = advisor.identify_blue_oceans(min_projects=1, limit=5)
+    # 4. Persist, score Blue Oceans, and fetch/export graph with proper isolation:
+    # - Mock fallback fixtures never write to persistent Neo4j (or overwrite live records on append).
+    # - Non-append in-memory searches build in a request-local store and publish atomically.
+    # - Non-append Neo4j searches preserve history but scope scoring and graph retrieval to this run.
+    use_request_local_store = is_mock_fallback or (db.mock_mode and reset_store)
+
+    if use_request_local_store:
+        local_store = InMemoryGraphStore()
+        local_session = MockSession(local_store)
+        for project in analyzed_projects:
+            github.save_to_graph(project, session=local_session)
+            link_components_to_project(project, session=local_session, reconcile=True)
+
+        print("\n--- Strategy Analysis ---")
+        oceans = advisor.identify_blue_oceans(min_projects=2, limit=5, session=local_session)
+        if not oceans and analyzed_projects:
+            oceans = advisor.identify_blue_oceans(min_projects=1, limit=5, session=local_session)
+
+        if export_path:
+            graph = export_landscape_to_json(output_path=export_path, session=local_session)
+        else:
+            graph = fetch_landscape_graph(session=local_session)
+
+        if db.mock_mode and reset_store:
+            db.publish_mock_store(local_store)
+    else:
+        for project in analyzed_projects:
+            github.save_to_graph(project)
+            link_components_to_project(project, reconcile=True)
+
+        scoped_urls: Optional[List[str]] = (
+            [p["url"] for p in analyzed_projects if p.get("url")] if reset_store else None
+        )
+
+        print("\n--- Strategy Analysis ---")
+        oceans = advisor.identify_blue_oceans(
+            min_projects=2,
+            limit=5,
+            project_urls=scoped_urls,
+        )
+        if not oceans and analyzed_projects:
+            oceans = advisor.identify_blue_oceans(
+                min_projects=1,
+                limit=5,
+                project_urls=scoped_urls,
+            )
+
+        if export_path:
+            graph = export_landscape_to_json(
+                output_path=export_path,
+                project_urls=scoped_urls,
+            )
+        else:
+            graph = fetch_landscape_graph(project_urls=scoped_urls)
+
     for ocean in oceans:
         print(
             f"🌊 Blue Ocean in '{ocean['topic']}': Score {ocean['blue_ocean_score']:.2f} "
             f"({ocean['project_count']} projects, {ocean['component_count']} components)"
         )
-
-    # 5. Export or fetch validated graph
-    if export_path:
-        graph = export_landscape_to_json(output_path=export_path)
-    else:
-        with db.get_session() as session:
-            if db.mock_mode:
-                raw_graph = session.storage
-            else:
-                res = session.run(
-                    """
-                    MATCH (n)
-                    WHERE n:Project OR n:Component
-                    OPTIONAL MATCH (n)-[r]->(m)
-                    WHERE m IS NULL OR m:Project OR m:Component
-                    RETURN collect(distinct {
-                        id: id(n),
-                        name: coalesce(n.name, n.username),
-                        type: labels(n)[0],
-                        url: n.url,
-                        category: n.type,
-                        description: n.description,
-                        stars: n.stars,
-                        language: n.primary_language
-                    }) as nodes,
-                    collect(distinct {source: id(n), target: id(m), type: type(r)}) as links
-                    """
-                ).single()
-                raw_graph = res if res else {"nodes": [], "links": []}
-        graph = validate_graph_data(raw_graph.get("nodes", []), raw_graph.get("links", []))
 
     ai_mode = (
         "gemini"
@@ -134,26 +149,64 @@ def run_research(
     }
 
 
-def link_components_to_project(project: Dict[str, Any]) -> None:
-    """Link extracted components to their project node in Neo4j / in-memory store."""
-    components = project.get("components") or []
-    if not components:
-        return
-    query = """
-    MATCH (p:Project {url: $url})
-    UNWIND $components as component
-    MERGE (c:Component {name: component.name})
-    SET c.type = component.type,
-        c.description = coalesce(component.description, '')
-    MERGE (p)-[:USES]->(c)
+def link_components_to_project(
+    project: Dict[str, Any],
+    session: Any = None,
+    reconcile: bool = True,
+) -> None:
     """
-    with db.get_session() as session:
-        session.run(
-            query,
-            url=project.get("url", ""),
-            name=project.get("name", ""),
-            components=components,
+    Link extracted components to their project node in Neo4j / in-memory store.
+    Skips modification if `components` is absent or None (extraction unavailable);
+    when `reconcile=True`, removes obsolete USES links absent from the new extraction.
+    """
+    if "components" not in project or project.get("components") is None:
+        return
+
+    components = [
+        comp
+        for comp in (project.get("components") or [])
+        if isinstance(comp, dict) and comp.get("name")
+    ]
+    component_names = [comp["name"] for comp in components]
+
+    if reconcile:
+        query = """
+        MATCH (p:Project {url: $url})
+        OPTIONAL MATCH (p)-[old_rel:USES]->(old_c:Component)
+        WHERE NOT old_c.name IN $component_names
+        DELETE old_rel
+        WITH DISTINCT p
+        FOREACH (component IN $components |
+            MERGE (c:Component {name: component.name})
+            SET c.type = component.type,
+                c.description = coalesce(component.description, '')
+            MERGE (p)-[:USES]->(c)
         )
+        """
+    else:
+        if not components:
+            return
+        query = """
+        MATCH (p:Project {url: $url})
+        FOREACH (component IN $components |
+            MERGE (c:Component {name: component.name})
+            SET c.type = component.type,
+                c.description = coalesce(component.description, '')
+            MERGE (p)-[:USES]->(c)
+        )
+        """
+
+    params = {
+        "url": project.get("url", ""),
+        "name": project.get("name", ""),
+        "components": components,
+        "component_names": component_names,
+    }
+    if session is not None:
+        session.run(query, **params)
+    else:
+        with db.get_session() as db_session:
+            db_session.run(query, **params)
 
 
 if __name__ == "__main__":
