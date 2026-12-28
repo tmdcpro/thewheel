@@ -1,4 +1,5 @@
 import os
+import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from neo4j import GraphDatabase
@@ -136,14 +137,101 @@ class InMemoryGraphStore:
     def merge_edge(self, source_id: int, target_id: int, rel_type: str) -> None:
         self.edges.add((source_id, target_id, rel_type))
 
-    def all_nodes(self, include_all_types: bool = False) -> List[Dict[str, Any]]:
-        nodes = list(self.projects.values()) + list(self.components.values())
+    def replace_project_topics(self, project_id: int, topics: List[str]) -> None:
+        """Reconcile a project's TAGGED_WITH edges to match the authoritative topic set."""
+        new_topic_ids: Set[int] = set()
+        for topic_name in topics or []:
+            topic = self.merge_topic(topic_name)
+            if topic:
+                new_topic_ids.add(topic["id"])
+        self.edges = {
+            (src, dst, rel)
+            for (src, dst, rel) in self.edges
+            if not (src == project_id and rel == "TAGGED_WITH" and dst not in new_topic_ids)
+        }
+        for tid in new_topic_ids:
+            self.merge_edge(project_id, tid, "TAGGED_WITH")
+
+    def replace_project_components(
+        self,
+        project_id: int,
+        components: List[Dict[str, Any]],
+        reconcile: bool = True,
+    ) -> None:
+        """Merge component nodes and optionally reconcile obsolete USES edges for a project."""
+        new_comp_ids: Set[int] = set()
+        for comp in components or []:
+            if not isinstance(comp, dict) or not comp.get("name"):
+                continue
+            cnode = self.merge_component(
+                name=comp["name"],
+                comp_type=comp.get("type", "Processing"),
+                description=comp.get("description", ""),
+            )
+            if cnode:
+                new_comp_ids.add(cnode["id"])
+        if reconcile:
+            self.edges = {
+                (src, dst, rel)
+                for (src, dst, rel) in self.edges
+                if not (src == project_id and rel == "USES" and dst not in new_comp_ids)
+            }
+        for cid in new_comp_ids:
+            self.merge_edge(project_id, cid, "USES")
+
+    def _project_ids_for_urls(self, project_urls: List[str]) -> Set[int]:
+        url_set = {u for u in project_urls if u}
+        return {
+            proj["id"]
+            for key, proj in self.projects.items()
+            if key in url_set or proj.get("url") in url_set
+        }
+
+    def all_nodes(
+        self,
+        include_all_types: bool = False,
+        project_urls: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        if project_urls is None:
+            nodes = list(self.projects.values()) + list(self.components.values())
+            if include_all_types:
+                nodes += list(self.authors.values()) + list(self.topics.values())
+            return sorted(nodes, key=lambda n: n["id"])
+
+        allowed_proj_ids = self._project_ids_for_urls(project_urls)
+        if not allowed_proj_ids:
+            return []
+        linked_comp_ids = {
+            dst
+            for (src, dst, rel) in self.edges
+            if rel == "USES" and src in allowed_proj_ids
+        }
+        nodes = [p for p in self.projects.values() if p["id"] in allowed_proj_ids]
+        nodes += [c for c in self.components.values() if c["id"] in linked_comp_ids]
         if include_all_types:
-            nodes += list(self.authors.values()) + list(self.topics.values())
+            linked_author_ids = {
+                src
+                for (src, dst, rel) in self.edges
+                if rel == "CREATED" and dst in allowed_proj_ids
+            }
+            linked_topic_ids = {
+                dst
+                for (src, dst, rel) in self.edges
+                if rel == "TAGGED_WITH" and src in allowed_proj_ids
+            }
+            nodes += [a for a in self.authors.values() if a["id"] in linked_author_ids]
+            nodes += [t for t in self.topics.values() if t["id"] in linked_topic_ids]
         return sorted(nodes, key=lambda n: n["id"])
 
-    def to_graph_dict(self, include_all_types: bool = False) -> Dict[str, List[Dict[str, Any]]]:
-        nodes = self.all_nodes(include_all_types=include_all_types)
+    def to_graph_dict(
+        self,
+        include_all_types: bool = False,
+        project_urls: Optional[List[str]] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        nodes = self.all_nodes(
+            include_all_types=include_all_types,
+            project_urls=project_urls,
+        )
         valid_ids = {n["id"] for n in nodes}
         links = [
             {"source": s, "target": t, "type": r}
@@ -152,14 +240,27 @@ class InMemoryGraphStore:
         ]
         return {"nodes": nodes, "links": links}
 
-    def compute_blue_oceans(self, min_projects: int = 2, limit: int = 5) -> List[Dict[str, Any]]:
+    def compute_blue_oceans(
+        self,
+        min_projects: int = 2,
+        limit: int = 5,
+        project_urls: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """Compute Blue Ocean scores: project_count / (component_count + 1) per topic."""
+        allowed_proj_ids: Optional[Set[int]] = None
+        if project_urls is not None:
+            allowed_proj_ids = self._project_ids_for_urls(project_urls)
+            if not allowed_proj_ids:
+                return []
+
         # Map topic_id -> set of project_ids
         topic_projects: Dict[int, Set[int]] = {}
         # Map project_id -> set of component_ids
         project_components: Dict[int, Set[int]] = {}
 
         for src, dst, rel in self.edges:
+            if allowed_proj_ids is not None and src not in allowed_proj_ids:
+                continue
             if rel == "TAGGED_WITH":
                 topic_projects.setdefault(dst, set()).add(src)
             elif rel == "USES":
@@ -194,13 +295,33 @@ class InMemoryGraphStore:
         return results[: max(1, limit)]
 
     def get_project_context(self, project_name: str) -> Dict[str, Any]:
-        """Return components used by a given project vs. its peers in the graph."""
-        target = None
+        """Return components used by a single unambiguously resolved project vs. its peers."""
         needle = (project_name or "").strip().lower()
-        for proj in self.projects.values():
-            if proj["name"].lower() == needle or needle in proj["name"].lower():
-                target = proj
-                break
+        target = None
+        ambiguous_matches: List[str] = []
+
+        if needle:
+            # 1. Exact case-insensitive full-name (or URL) match
+            exact_matches = [
+                proj
+                for proj in self.projects.values()
+                if proj["name"].lower() == needle or (proj.get("url") or "").lower() == needle
+            ]
+            if len(exact_matches) == 1:
+                target = exact_matches[0]
+            elif len(exact_matches) > 1:
+                ambiguous_matches = sorted(p["name"] for p in exact_matches)
+            else:
+                # 2. Partial match only when it uniquely identifies one project
+                partial_matches = [
+                    proj
+                    for proj in self.projects.values()
+                    if needle in proj["name"].lower()
+                ]
+                if len(partial_matches) == 1:
+                    target = partial_matches[0]
+                elif len(partial_matches) > 1:
+                    ambiguous_matches = sorted(p["name"] for p in partial_matches)
 
         comp_by_id = {c["id"]: c["name"] for c in self.components.values()}
         proj_comps: List[str] = []
@@ -220,6 +341,8 @@ class InMemoryGraphStore:
         missing_peer_comps = sorted(peer_comps - set(proj_comps))
         return {
             "found": target is not None,
+            "ambiguous": bool(ambiguous_matches),
+            "matches": ambiguous_matches,
             "project": target["name"] if target else project_name,
             "project_components": sorted(set(proj_comps)),
             "peer_components": missing_peer_comps,
@@ -275,10 +398,7 @@ class MockSession:
                 if author:
                     self.store.merge_edge(author["id"], proj["id"], "CREATED")
 
-            for topic_name in kwargs.get("topics") or []:
-                topic = self.store.merge_topic(topic_name)
-                if topic:
-                    self.store.merge_edge(proj["id"], topic["id"], "TAGGED_WITH")
+            self.store.replace_project_topics(proj["id"], kwargs.get("topics") or [])
 
             return MockResult([], single_record=self.storage)
 
@@ -289,29 +409,34 @@ class MockSession:
             if proj is None and url:
                 proj = self.store.merge_project(url=url, name=kwargs.get("name", url))
             if proj is not None:
-                for comp in kwargs.get("components") or []:
-                    if not isinstance(comp, dict) or not comp.get("name"):
-                        continue
-                    cnode = self.store.merge_component(
-                        name=comp["name"],
-                        comp_type=comp.get("type", "Processing"),
-                        description=comp.get("description", ""),
-                    )
-                    if cnode:
-                        self.store.merge_edge(proj["id"], cnode["id"], "USES")
+                reconcile = "DELETE old_rel" in query
+                self.store.replace_project_components(
+                    proj["id"],
+                    kwargs.get("components") or [],
+                    reconcile=reconcile,
+                )
             return MockResult([], single_record=self.storage)
 
         # 3. Blue Ocean Strategy Query (from StrategyAdvisor.identify_blue_oceans)
         if "blue_ocean_score" in query or "TAGGED_WITH" in query and "RETURN" in query:
             min_projects = int(kwargs.get("min_projects", 2))
             limit = int(kwargs.get("limit", 5))
-            rows = self.store.compute_blue_oceans(min_projects=min_projects, limit=limit)
+            project_urls = kwargs.get("project_urls")
+            rows = self.store.compute_blue_oceans(
+                min_projects=min_projects,
+                limit=limit,
+                project_urls=project_urls,
+            )
             return MockResult(rows)
 
         # 4. Graph Export Query (from src/data/exporter.py)
-        if "MATCH (n)" in query and "as nodes" in query:
+        if ("MATCH (n)" in query or "MATCH (p:Project)" in query) and "as nodes" in query:
             include_all = bool(kwargs.get("include_all_types", False))
-            exported = self.store.to_graph_dict(include_all_types=include_all)
+            project_urls = kwargs.get("project_urls")
+            exported = self.store.to_graph_dict(
+                include_all_types=include_all,
+                project_urls=project_urls,
+            )
             return MockResult([exported], single_record=exported)
 
         # 5. Pivot Context Query (from StrategyAdvisor.propose_pivots)
@@ -331,6 +456,7 @@ class Neo4jConnection:
         if cls._instance is None:
             cls._instance = super(Neo4jConnection, cls).__new__(cls)
             cls._instance._driver = None
+            cls._instance._lock = threading.RLock()
             cls._instance.mock_mode = False
             cls._instance.mock_store = InMemoryGraphStore()
             cls._instance.last_error: Optional[str] = None
@@ -342,11 +468,18 @@ class Neo4jConnection:
 
     @property
     def mock_storage(self) -> Dict[str, List[Dict[str, Any]]]:
-        return self.mock_store.to_graph_dict(include_all_types=False)
+        with self._lock:
+            return self.mock_store.to_graph_dict(include_all_types=False)
 
     def reset(self) -> None:
         """Clear in-memory graph state."""
-        self.mock_store.reset()
+        with self._lock:
+            self.mock_store.reset()
+
+    def publish_mock_store(self, store: InMemoryGraphStore) -> None:
+        """Atomically publish a completed request-local in-memory graph snapshot."""
+        with self._lock:
+            self.mock_store = store
 
     def close(self) -> None:
         if self._driver is not None:
@@ -398,11 +531,12 @@ class Neo4jConnection:
         return self.connect(uri, user, password, fallback_to_mock=True)
 
     def get_session(self):
-        if self.mock_mode:
-            return MockSession(self.mock_store)
-        if not self._driver:
-            raise ConnectionError("Driver not initialized. Call connect() or connect_from_env() first.")
-        return self._driver.session()
+        with self._lock:
+            if self.mock_mode:
+                return MockSession(self.mock_store)
+            if not self._driver:
+                raise ConnectionError("Driver not initialized. Call connect() or connect_from_env() first.")
+            return self._driver.session()
 
 
 # Global instance

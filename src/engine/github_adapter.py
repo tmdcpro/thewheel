@@ -1,7 +1,8 @@
 from datetime import date, timedelta
 import os
+import re
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -12,10 +13,16 @@ from src.engine.collector import BaseCollector
 class GitHubAdapter(BaseCollector):
     """Collector for GitHub repositories with live API integration and graceful fallback."""
 
-    def __init__(self, api_token: Optional[str] = None, max_retries: int = 2):
+    def __init__(
+        self,
+        api_token: Optional[str] = None,
+        max_retries: int = 2,
+        include_private: bool = False,
+    ):
         super().__init__("GitHub")
         self.base_url = "https://api.github.com/search/repositories"
         self.max_retries = max_retries
+        self.include_private = include_private
         self.last_source = "idle"
         self.last_error: Optional[str] = None
 
@@ -77,7 +84,13 @@ class GitHubAdapter(BaseCollector):
                 if key.startswith("custom_") and str(val).strip():
                     parts.append(str(val).strip())
 
-        return " ".join(parts)
+        assembled = " ".join(parts)
+        if not self.include_private:
+            assembled = re.sub(r"\bis:(?:private|internal)\b", "", assembled, flags=re.IGNORECASE)
+            assembled = " ".join(assembled.split())
+            if not re.search(r"\bis:public\b", assembled, flags=re.IGNORECASE):
+                assembled = f"{assembled} is:public".strip()
+        return assembled
 
     def search(self, query: str, filters: Optional[Dict] = None) -> List[Dict]:
         """Search GitHub for repositories matching the query and optional filters."""
@@ -122,6 +135,8 @@ class GitHubAdapter(BaseCollector):
 
                 data = response.json()
                 items = data.get("items", [])
+                if not self.include_private:
+                    items = [item for item in items if not item.get("private")]
                 self.last_source = "github_api"
                 print(f"✅ Found {len(items)} repositories from GitHub API")
                 return [self.extract_metadata(item) for item in items[:per_page]]
@@ -262,8 +277,8 @@ class GitHubAdapter(BaseCollector):
             "topics": [str(t) for t in topics if t],
         }
 
-    def save_to_graph(self, project_data: Dict):
-        """Persist project, author, and topic metadata to Neo4j (or in-memory mock store)."""
+    def save_to_graph(self, project_data: Dict, session: Any = None):
+        """Persist project, author, and reconciled topic metadata to Neo4j (or in-memory store)."""
         query = """
         MERGE (p:Project {url: $url})
         SET p.name = $name,
@@ -275,9 +290,15 @@ class GitHubAdapter(BaseCollector):
         MERGE (a)-[:CREATED]->(p)
 
         WITH p
-        UNWIND $topics as topic
-        MERGE (t:Topic {name: topic})
-        MERGE (p)-[:TAGGED_WITH]->(t)
+        OPTIONAL MATCH (p)-[old_rel:TAGGED_WITH]->(old_t:Topic)
+        WHERE NOT old_t.name IN $topics
+        DELETE old_rel
+
+        WITH DISTINCT p
+        FOREACH (topic IN $topics |
+            MERGE (t:Topic {name: topic})
+            MERGE (p)-[:TAGGED_WITH]->(t)
+        )
         """
         params = {
             "url": project_data.get("url", ""),
@@ -288,8 +309,11 @@ class GitHubAdapter(BaseCollector):
             "author": project_data.get("author", "unknown"),
             "topics": project_data.get("topics", []),
         }
-        with db.get_session() as session:
+        if session is not None:
             session.run(query, **params)
+        else:
+            with db.get_session() as db_session:
+                db_session.run(query, **params)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,14 @@ set -e
 echo "🎯 The Wheel - Live GitHub & Gemini Research Engine"
 echo "==================================================="
 
-# Prefer active python3; fall back to local venv only if usable on this OS
-PYTHON_BIN="$(command -v python3 || true)"
+# Use the active environment or the project environment before system Python.
+if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python3" ]; then
+    PYTHON_BIN="$VIRTUAL_ENV/bin/python3"
+elif [ -x "venv/bin/python3" ]; then
+    PYTHON_BIN="venv/bin/python3"
+else
+    PYTHON_BIN="$(command -v python3 || true)"
+fi
 if [ -z "$PYTHON_BIN" ]; then
     echo "❌ python3 not found. Please install Python 3.11+."
     exit 1

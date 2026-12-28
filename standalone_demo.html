@@ -291,6 +291,28 @@
             ? window.location.origin
             : 'http://localhost:5000';
 
+        // Null means no authoritative backend Blue Ocean result for the displayed search yet.
+        let currentBlueOceans = null;
+
+        function escapeHtml(value) {
+            return String(value ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function mapBackendBlueOceans(backendOpportunities) {
+            return (backendOpportunities || []).map(opp => ({
+                domain: opp.topic,
+                projects: opp.project_count,
+                components: opp.component_count,
+                score: Number(opp.blue_ocean_score) || 0,
+                insight: opp.insight || generateInsight(opp.topic, { projects: opp.project_count }, opp.blue_ocean_score)
+            }));
+        }
+
         function searchProjects() {
             const query = document.getElementById('search-query').value.trim();
             if (!query) {
@@ -328,8 +350,11 @@
                 }
                 
                 updateVisualization(data);
-                if (Array.isArray(data.blue_oceans) && data.blue_oceans.length > 0) {
-                    displayBackendBlueOceans(data.blue_oceans);
+                if (Array.isArray(data.blue_oceans)) {
+                    currentBlueOceans = mapBackendBlueOceans(data.blue_oceans);
+                    displayBlueOceanResults(currentBlueOceans);
+                } else {
+                    currentBlueOceans = null;
                 }
                 const aiLabel = data.ai_mode === 'gemini' ? 'Gemini AI' : 'Keyword fallback';
                 const srcLabel = data.source === 'github_api' ? 'GitHub API' : 'Mock fallback';
@@ -342,6 +367,7 @@
                 status.textContent = '⚠️ API unavailable, using offline mock data';
                 
                 // Fallback to mock data
+                currentBlueOceans = null;
                 const mockResults = generateMockResults(query, filters);
                 updateVisualization(mockResults);
             });
@@ -444,7 +470,9 @@
         }
 
         function clearResults() {
+            currentBlueOceans = null;
             updateVisualization(initialData);
+            document.getElementById('blue-ocean-results').textContent = 'Click "Analyze Opportunities" to discover underserved markets';
             document.getElementById('search-status').textContent = '✅ Cleared - showing initial data';
         }
 
@@ -497,8 +525,8 @@
                     hideTooltip();
                 })
                 .on("click", (event, d) => {
-                    if (d.url) {
-                        window.open(d.url, '_blank');
+                    if (d.url && /^https?:\/\//i.test(d.url)) {
+                        window.open(d.url, '_blank', 'noopener,noreferrer');
                     }
                 })
                 .call(d3.drag()
@@ -549,14 +577,8 @@
         }
 
         function displayBackendBlueOceans(backendOpportunities) {
-            const mapped = (backendOpportunities || []).map(opp => ({
-                domain: opp.topic,
-                projects: opp.project_count,
-                components: opp.component_count,
-                score: opp.blue_ocean_score,
-                insight: opp.insight || generateInsight(opp.topic, { projects: opp.project_count }, opp.blue_ocean_score)
-            }));
-            displayBlueOceanResults(mapped);
+            currentBlueOceans = mapBackendBlueOceans(backendOpportunities);
+            displayBlueOceanResults(currentBlueOceans);
         }
 
         function analyzeBlueOceans() {
@@ -566,7 +588,7 @@
             }
 
             const blueOceanResults = document.getElementById('blue-ocean-results');
-            blueOceanResults.innerHTML = '🔄 Querying graph for Blue Ocean opportunities...';
+            blueOceanResults.textContent = '🔄 Querying graph for Blue Ocean opportunities...';
 
             fetch(`${API_BASE}/api/blue-oceans`)
                 .then(res => {
@@ -574,10 +596,10 @@
                     return res.json();
                 })
                 .then(payload => {
-                    if (Array.isArray(payload.opportunities) && payload.opportunities.length > 0) {
+                    if (Array.isArray(payload.opportunities)) {
                         displayBackendBlueOceans(payload.opportunities);
                     } else {
-                        displayBlueOceanResults(calculateBlueOceans(currentData));
+                        throw new Error('Invalid opportunities payload');
                     }
                 })
                 .catch(() => {
@@ -647,13 +669,13 @@
                 html += `
                     <div style="margin: 8px 0; padding: 8px; background: rgba(255,255,255,0.05); border-radius: 4px;">
                         <div style="font-weight: bold; color: ${scoreColor};">
-                            ${index + 1}. ${opp.domain} (Score: ${opp.score.toFixed(2)})
+                            ${index + 1}. ${escapeHtml(opp.domain)} (Score: ${Number(opp.score).toFixed(2)})
                         </div>
                         <div style="font-size: 11px; color: #aaa; margin-top: 3px;">
-                            ${opp.insight}
+                            ${escapeHtml(opp.insight)}
                         </div>
                         <div style="font-size: 10px; color: #666; margin-top: 2px;">
-                            ${opp.projects} projects • ${opp.components ?? 0} shared components
+                            ${Number(opp.projects) || 0} projects • ${Number(opp.components ?? 0)} shared components
                         </div>
                     </div>
                 `;
@@ -665,24 +687,25 @@
 
         function showTooltip(event, d) {
             const tooltip = document.getElementById('tooltip');
-            const repoName = d.name.split('/')[1] || d.name;
-            const orgName = d.name.split('/')[0] || '';
+            const nameStr = String(d.name ?? '');
+            const repoName = nameStr.split('/')[1] || nameStr;
+            const orgName = nameStr.split('/')[0] || '';
             
-            let content = `<h4>${repoName}</h4>`;
+            let content = `<h4>${escapeHtml(repoName)}</h4>`;
             
             if (d.type === 'Project') {
-                content += `<div><strong>Organization:</strong> ${orgName}</div>`;
-                if (d.language) content += `<div><strong>Language:</strong> ${d.language}</div>`;
-                if (d.stars !== undefined) content += `<div><strong>Stars:</strong> ${Number(d.stars).toLocaleString()}</div>`;
-                if (d.description) content += `<div style="margin-top:4px;color:#ccc;">${d.description}</div>`;
-                if (d.url) {
+                content += `<div><strong>Organization:</strong> ${escapeHtml(orgName)}</div>`;
+                if (d.language) content += `<div><strong>Language:</strong> ${escapeHtml(d.language)}</div>`;
+                if (d.stars !== undefined) content += `<div><strong>Stars:</strong> ${escapeHtml(Number(d.stars).toLocaleString())}</div>`;
+                if (d.description) content += `<div style="margin-top:4px;color:#ccc;">${escapeHtml(d.description)}</div>`;
+                if (d.url && /^https?:\/\//i.test(d.url)) {
                     content += `<div style="margin-top:4px;"><strong>URL:</strong> <span style="color: #4a90e2;">Click to open</span></div>`;
                 }
                 content += `<div class="meta">Click to open repository • Drag to move</div>`;
             } else {
-                content += `<div><strong>Type:</strong> ${d.type}</div>`;
-                if (d.category) content += `<div><strong>Category:</strong> ${d.category}</div>`;
-                if (d.description) content += `<div style="margin-top:4px;color:#ccc;">${d.description}</div>`;
+                content += `<div><strong>Type:</strong> ${escapeHtml(d.type)}</div>`;
+                if (d.category) content += `<div><strong>Category:</strong> ${escapeHtml(d.category)}</div>`;
+                if (d.description) content += `<div style="margin-top:4px;color:#ccc;">${escapeHtml(d.description)}</div>`;
                 content += `<div class="meta">Reusable architectural component</div>`;
             }
             
@@ -741,11 +764,13 @@
                 }
             });
             
-            const opportunities = calculateBlueOceans(currentData);
+            const opportunities = currentBlueOceans !== null
+                ? currentBlueOceans
+                : calculateBlueOceans(currentData);
             if (opportunities.length > 0) {
                 report += `## 🌊 Blue Ocean Opportunities\n\n`;
                 opportunities.slice(0, 3).forEach((opp, index) => {
-                    report += `${index + 1}. **${opp.domain}** (Score: ${opp.score.toFixed(2)})\n`;
+                    report += `${index + 1}. **${opp.domain}** (Score: ${Number(opp.score).toFixed(2)})\n`;
                     report += `   - ${opp.insight}\n`;
                     report += `   - Projects analyzed: ${opp.projects}\n\n`;
                 });

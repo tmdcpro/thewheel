@@ -462,3 +462,313 @@ class TestInterfacesAndE2E:
         assert summary["db_mode"] == "mock"
         assert len(summary["blue_oceans"]) == 2
         assert out_path.exists()
+
+
+# =============================================================================
+# 5. Regression Tests for PR #2 Devin Review Findings
+# =============================================================================
+class TestDevinReviewRegressions:
+    def test_lowercase_gemini_categories_are_preserved(self):
+        from src.engine.analyzer import _normalize_component_type
+
+        assert _normalize_component_type("security") == "Security"
+        assert _normalize_component_type("storage") == "Storage"
+        assert _normalize_component_type("frontend") == "Frontend"
+        assert _normalize_component_type("interface") == "Interface"
+        assert _normalize_component_type("devops") == "DevOps"
+        assert _normalize_component_type("processing") == "Processing"
+
+    def test_github_adapter_enforces_public_only_by_default(self):
+        adapter = GitHubAdapter(api_token="ghp_secret_token")
+        query = adapter.build_search_query(
+            "internal tools is:private",
+            {"custom_0": "is:private", "language": "python"},
+        )
+        assert "is:public" in query
+        assert "is:private" not in query.lower()
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "items": [
+                {
+                    "full_name": "acme/secret-repo",
+                    "html_url": "https://github.com/acme/secret-repo",
+                    "description": "Private repo",
+                    "stargazers_count": 5,
+                    "owner": {"login": "acme"},
+                    "language": "Python",
+                    "topics": ["internal"],
+                    "private": True,
+                },
+                {
+                    "full_name": "acme/public-repo",
+                    "html_url": "https://github.com/acme/public-repo",
+                    "description": "Public repo",
+                    "stargazers_count": 50,
+                    "owner": {"login": "acme"},
+                    "language": "Python",
+                    "topics": ["public"],
+                    "private": False,
+                },
+            ]
+        }
+        with patch("src.engine.github_adapter.requests.get", return_value=mock_resp):
+            results = adapter.search("tools", {"limit": 5})
+
+        assert [r["name"] for r in results] == ["acme/public-repo"]
+
+    def test_mock_fallback_does_not_overwrite_neo4j(self):
+        fake_session = MagicMock()
+        fake_session.__enter__.return_value = fake_session
+        fake_session.__exit__.return_value = False
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        mock_resp.text = "rate limit exceeded"
+
+        orig_mock_mode = db.mock_mode
+        orig_driver = db._driver
+        try:
+            db.mock_mode = False
+            db._driver = MagicMock()
+            db._driver.session.return_value = fake_session
+
+            with patch("src.engine.github_adapter.requests.get", return_value=mock_resp):
+                summary = run_research(
+                    "django",
+                    limit=2,
+                    use_ai=False,
+                    export_path=None,
+                    reset_store=True,
+                )
+
+            assert summary["source"] == "mock_fallback"
+            assert summary["total_projects"] >= 1
+            fake_session.run.assert_not_called()
+        finally:
+            db.mock_mode = orig_mock_mode
+            db._driver = orig_driver
+
+    def test_concurrent_non_append_searches_do_not_mix_projects(self):
+        import threading
+
+        search_a_started = threading.Event()
+        search_b_done = threading.Event()
+        results_holder = {}
+
+        def controlled_search(self, query, filters=None):
+            self.last_source = "github_api"
+            if query == "alpha":
+                search_a_started.set()
+                assert search_b_done.wait(timeout=5)
+                return [
+                    {
+                        "name": "org/alpha-app",
+                        "url": "https://github.com/org/alpha-app",
+                        "description": "Alpha REST API",
+                        "stars": 100,
+                        "author": "org",
+                        "language": "python",
+                        "topics": ["alpha-topic"],
+                    }
+                ]
+            return [
+                {
+                    "name": "org/beta-app",
+                    "url": "https://github.com/org/beta-app",
+                    "description": "Beta Graph Database",
+                    "stars": 200,
+                    "author": "org",
+                    "language": "python",
+                    "topics": ["beta-topic"],
+                }
+            ]
+
+        def run_a():
+            results_holder["a"] = run_research(
+                "alpha", limit=1, use_ai=False, export_path=None, reset_store=True
+            )
+
+        def run_b():
+            assert search_a_started.wait(timeout=5)
+            results_holder["b"] = run_research(
+                "beta", limit=1, use_ai=False, export_path=None, reset_store=True
+            )
+            search_b_done.set()
+
+        with patch.object(GitHubAdapter, "search", controlled_search):
+            t_a = threading.Thread(target=run_a)
+            t_b = threading.Thread(target=run_b)
+            t_a.start()
+            t_b.start()
+            t_a.join(timeout=10)
+            t_b.join(timeout=10)
+
+        a_projects = [n["name"] for n in results_holder["a"]["graph"]["nodes"] if n["type"] == "Project"]
+        b_projects = [n["name"] for n in results_holder["b"]["graph"]["nodes"] if n["type"] == "Project"]
+        assert a_projects == ["org/alpha-app"]
+        assert b_projects == ["org/beta-app"]
+        assert [o["topic"] for o in results_holder["a"]["blue_oceans"]] == ["alpha-topic"]
+        assert [o["topic"] for o in results_holder["b"]["blue_oceans"]] == ["beta-topic"]
+
+    def test_neo4j_non_append_empty_search_returns_empty_without_wiping_history(self):
+        fake_session = MagicMock()
+        fake_session.__enter__.return_value = fake_session
+        fake_session.__exit__.return_value = False
+
+        orig_mock_mode = db.mock_mode
+        orig_driver = db._driver
+        try:
+            db.mock_mode = False
+            db._driver = MagicMock()
+            db._driver.session.return_value = fake_session
+
+            with patch.object(GitHubAdapter, "search", return_value=[]):
+                summary = run_research(
+                    "nonexistent-term-xyz",
+                    limit=5,
+                    use_ai=False,
+                    export_path=None,
+                    reset_store=True,
+                )
+
+            assert summary["total_projects"] == 0
+            assert summary["blue_oceans"] == []
+            assert summary["graph"] == {"nodes": [], "links": []}
+            # Empty scoped URL set must not query or wipe Neo4j
+            fake_session.run.assert_not_called()
+        finally:
+            db.mock_mode = orig_mock_mode
+            db._driver = orig_driver
+
+    def test_refresh_reconciles_obsolete_topics_and_components(self):
+        adapter = GitHubAdapter()
+        initial = {
+            "name": "org/evolving",
+            "url": "https://github.com/org/evolving",
+            "description": "Uses postgres database and auth",
+            "stars": 10,
+            "author": "org",
+            "language": "python",
+            "topics": ["database", "legacy"],
+            "components": [
+                {"name": "Database Layer", "type": "Storage", "description": "DB"},
+                {"name": "Authentication System", "type": "Security", "description": "Auth"},
+            ],
+        }
+        adapter.save_to_graph(initial)
+        link_components_to_project(initial)
+
+        # Refresh with removed topic and removed component
+        refreshed = dict(initial)
+        refreshed["topics"] = ["cli"]
+        refreshed["components"] = [
+            {"name": "Command Line Tool", "type": "Interface", "description": "CLI"},
+        ]
+        adapter.save_to_graph(refreshed)
+        link_components_to_project(refreshed)
+
+        ctx = db.mock_store.get_project_context("org/evolving")
+        assert ctx["project_components"] == ["Command Line Tool"]
+
+        advisor = StrategyAdvisor()
+        oceans = advisor.identify_blue_oceans(min_projects=1, limit=10)
+        topics = {o["topic"] for o in oceans}
+        assert topics == {"cli"}
+
+        # Missing/None components (unavailable extraction) must NOT wipe existing links
+        link_components_to_project({"url": initial["url"], "name": initial["name"], "components": None})
+        assert db.mock_store.get_project_context("org/evolving")["project_components"] == ["Command Line Tool"]
+
+        # Authoritative empty extraction [] clears obsolete component links
+        link_components_to_project({"url": initial["url"], "name": initial["name"], "components": []})
+        assert db.mock_store.get_project_context("org/evolving")["project_components"] == []
+
+    def test_pivot_resolves_exact_project_identity_over_similar_name(self):
+        adapter = GitHubAdapter()
+        toolkit = {
+            "name": "org/toolkit",
+            "url": "https://github.com/org/toolkit",
+            "description": "Toolkit with database",
+            "stars": 500,
+            "author": "org",
+            "language": "python",
+            "topics": ["devtools"],
+            "components": [{"name": "Database Layer", "type": "Storage", "description": "DB"}],
+        }
+        tool = {
+            "name": "org/tool",
+            "url": "https://github.com/org/tool",
+            "description": "Simple CLI tool",
+            "stars": 100,
+            "author": "org",
+            "language": "python",
+            "topics": ["devtools"],
+            "components": [{"name": "Command Line Tool", "type": "Interface", "description": "CLI"}],
+        }
+        # Insert org/toolkit BEFORE org/tool to reproduce the original bug
+        for proj in (toolkit, tool):
+            adapter.save_to_graph(proj)
+            link_components_to_project(proj)
+
+        ctx = db.mock_store.get_project_context("org/tool")
+        assert ctx["found"] is True
+        assert ctx["project"] == "org/tool"
+        assert ctx["project_components"] == ["Command Line Tool"]
+        assert ctx["peer_components"] == ["Database Layer"]
+
+        advisor = StrategyAdvisor()
+        advice = advisor.propose_pivots("org/tool")
+        assert "Database Layer" in advice
+
+        # Ambiguous partial name raises ValueError instead of merging both repos
+        with pytest.raises(ValueError, match="Ambiguous project name"):
+            advisor.propose_pivots("tool")
+
+    def test_api_protects_gemini_quota_from_anonymous_requests(self, monkeypatch):
+        import api_server
+
+        api_server._rate_limit_buckets.clear()
+        client = api_server.app.test_client()
+
+        # When GEMINI_API_KEY is set without WHEEL_API_KEY, anonymous use_ai=True is rejected
+        monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+        monkeypatch.delenv("WHEEL_API_KEY", raising=False)
+        monkeypatch.delenv("WHEEL_ALLOW_ANONYMOUS_AI", raising=False)
+
+        resp_search = client.post("/api/search", json={"query": "web", "use_ai": True})
+        assert resp_search.status_code == 401
+
+        resp_pivot = client.post("/api/pivot", json={"project_name": "org/a", "use_ai": True})
+        assert resp_pivot.status_code == 401
+
+        # Deterministic keyword mode (use_ai=False) still works when WHEEL_API_KEY is unset
+        resp_pivot_no_ai = client.post("/api/pivot", json={"project_name": "org/a", "use_ai": False})
+        assert resp_pivot_no_ai.status_code == 200
+
+        # When WHEEL_API_KEY is set, valid X-API-Key authorizes the request
+        monkeypatch.setenv("WHEEL_API_KEY", "secret-wheel-key")
+        assert client.post("/api/pivot", json={"project_name": "org/a", "use_ai": False}).status_code == 401
+        ok = client.post(
+            "/api/pivot",
+            json={"project_name": "org/a", "use_ai": False},
+            headers={"X-API-Key": "secret-wheel-key"},
+        )
+        assert ok.status_code == 200
+
+    def test_start_demo_prefers_venv_python(self):
+        with open("start_demo.sh", "r", encoding="utf-8") as fh:
+            script = fh.read()
+        assert "$VIRTUAL_ENV/bin/python3" in script
+        assert "venv/bin/python3" in script
+
+    def test_standalone_demo_escapes_html_and_preserves_backend_blue_oceans(self):
+        with open("standalone_demo.html", "r", encoding="utf-8") as fh:
+            html = fh.read()
+        assert "function escapeHtml(" in html
+        assert "escapeHtml(d.description)" in html
+        assert "escapeHtml(repoName)" in html
+        assert "currentBlueOceans !== null" in html
+        assert "if (Array.isArray(payload.opportunities)) {" in html
+        assert "if (Array.isArray(payload.opportunities) && payload.opportunities.length > 0)" not in html
